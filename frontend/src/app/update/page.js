@@ -6,6 +6,7 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 
 import ProtectedRoute from "../components/ProtectedRoute";
+import { apiFetch } from "../../lib/api";
 
 export default function UpdatePage() {
   const router = useRouter();
@@ -106,8 +107,8 @@ export default function UpdatePage() {
     setLoading(true);
 
     try {
-      const response = await fetch(
-        "http://localhost:3001/api/update",
+      const response = await apiFetch(
+        "/api/update",
         {
           method: "PUT",
           headers: {

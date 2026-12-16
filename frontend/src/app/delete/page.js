@@ -5,6 +5,7 @@ import { useRouter } from "next/navigation";
 import Link from "next/link";
 
 import ProtectedRoute from "../components/ProtectedRoute";
+import { apiFetch } from "../../lib/api";
 
 export default function DeletePage() {
     const router = useRouter();
@@ -39,7 +40,7 @@ export default function DeletePage() {
         setMessage("");
 
         try {
-            const response = await fetch("http://localhost:3001/api/delete", {
+            const response = await apiFetch("/api/delete", {
                 method: "DELETE",
                 headers: {
                     Authorization: `Bearer ${sessionStorage.getItem("accessToken")}`,

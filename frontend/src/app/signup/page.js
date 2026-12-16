@@ -6,6 +6,7 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 
 import GuestRoute from "../components/GuestRoute";
+import { apiFetch } from "../../lib/api";
 
 export default function SignupPage() {
   const router = useRouter();
@@ -69,8 +70,8 @@ async function handleSubmit(event) {
   setLoading(true);
 
   try {
-    const response = await fetch(
-      "http://localhost:3001/api/signup",
+    const response = await apiFetch(
+      "/api/signup",
       {
         method: "POST",
         headers: {
