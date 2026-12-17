@@ -30,6 +30,6 @@ RUN npm ci --omit=dev && npm cache clean --force
 COPY --from=builder /app/dist ./dist
 
 # NestJS listens on port 3001 by default
-EXPOSE 3001
+EXPOSE 80
 
 CMD ["node", "dist/main.js"]
