@@ -1,0 +1,53 @@
+
+services:
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile.dev
+    env_file:
+      - ./backend/.env
+    ports:
+      - "3001:3001"
+    restart: unless-stopped
+    develop:
+      watch:
+        # Sync backend source files
+        - action: sync
+          path: ./backend/src
+          target: /app/src
+
+        # Rebuild when dependencies change
+        - action: rebuild
+          path: ./backend/package.json
+
+        - action: rebuild
+          path: ./backend/package-lock.json
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile.dev
+      args:
+        NEXT_PUBLIC_API_URL: http://localhost:3001
+    ports:
+      - "3000:3000"
+    depends_on:
+      - backend
+    restart: unless-stopped
+    develop:
+      watch:
+        # Sync frontend source files
+        - action: sync
+          path: ./frontend/src
+          target: /app/src
+
+        - action: sync
+          path: ./frontend/public
+          target: /app/public
+
+        # Rebuild when dependencies change
+        - action: rebuild
+          path: ./frontend/package.json
+
+        - action: rebuild
+          path: ./frontend/package-lock.json

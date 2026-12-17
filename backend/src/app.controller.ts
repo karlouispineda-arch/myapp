@@ -25,7 +25,7 @@ export class AppController {
   getHello() {
     return {
       success: true,
-      message: 'Hello from the backend!',
+      message: 'Hello from the backend and the DOCKER! ERROR?',
       timestamp: new Date(),
     };
   }
