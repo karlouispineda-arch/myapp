@@ -1,3 +1,4 @@
+
 const apiBaseUrl = (
   process.env.NEXT_PUBLIC_API_URL ||
   (typeof window !== "undefined" &&
@@ -11,7 +12,15 @@ export function apiFetch(path, options) {
     throw new Error("NEXT_PUBLIC_API_URL is not configured.");
   }
 
-  const endpoint = path.startsWith("/") ? path : `/${path}`;
+  let endpoint = path.startsWith("/") ? path : `/${path}`;
+
+  // Prevent duplicate /api prefixes
+  if (
+    apiBaseUrl.endsWith("/api") &&
+    endpoint.startsWith("/api/")
+  ) {
+    endpoint = endpoint.substring(4);
+  }
 
   return fetch(`${apiBaseUrl}${endpoint}`, options);
 }
