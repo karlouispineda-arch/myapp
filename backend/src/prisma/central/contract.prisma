@@ -1,0 +1,9 @@
+// use prisma-8
+
+model TenantDirectory {
+    id           Uuid     @id @onCreate(uuid())
+    username     String   @unique
+    email        String   @unique
+    databaseName String   @unique
+    createdAt    DateTime @default(now())
+}

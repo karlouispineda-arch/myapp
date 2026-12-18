@@ -2,6 +2,7 @@
 const nextConfig = {
   /* config options here */
   output: "standalone",
+  devIndicators: false,
   experimental: {
     agentFeedback: true,
   },

@@ -5,6 +5,8 @@ import { AuthenticationModule } from '@nestjs/authentication';
 import { AppController } from './app.controller.js';
 import { AppService } from './app.service.js';
 import { JwtAuth } from './auth/jwt-auth.provider.js';
+import { DatabaseProvisioningService } from './prisma/central/database-provisioning.service.js';
+import { CentralDatabaseService } from './prisma/central/central-database.service.js';
 
 @Module({
   imports: [
@@ -19,6 +21,12 @@ import { JwtAuth } from './auth/jwt-auth.provider.js';
     }),
   ],
   controllers: [AppController],
-  providers: [AppService, JwtAuth],
+  providers: [
+    AppService,
+    JwtAuth,
+    CentralDatabaseService,
+    DatabaseProvisioningService,
+  ],
+  exports: [CentralDatabaseService],
 })
 export class AppModule {}

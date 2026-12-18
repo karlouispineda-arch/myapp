@@ -3,6 +3,7 @@
 import { useState } from "react";
 import { useRouter } from "next/navigation";
 import Link from "next/link";
+import Swal from "sweetalert2";
 
 import GuestRoute from "../components/GuestRoute";
 import { apiFetch } from "../../lib/api";
@@ -67,7 +68,10 @@ export default function LoginPage() {
         String(Date.now() + result.expiresIn * 1000)
       );
 
-      alert(result.message || "Login successful!");
+      await Swal.fire({
+        icon: "success",
+        title: result.message || "Login successful!",
+      });
 
       setIdentifier("");
       setPassword("");

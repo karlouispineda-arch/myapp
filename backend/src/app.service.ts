@@ -1,638 +1,531 @@
 
-import {
-  Injectable,
-  BadRequestException,
-  ConflictException,
-  NotFoundException,
-  OnModuleDestroy,
-  UnauthorizedException
-} from '@nestjs/common';
+  import {
+    Injectable,
+    BadRequestException,
+    ConflictException,
+    NotFoundException,
+    UnauthorizedException,
+  } from '@nestjs/common';
 
-import 'dotenv/config';
-import postgres from '@prisma/orm-postgres/runtime';
-import { contractFromJson } from '@prisma/orm-postgres/static';
-import type { Contract } from './prisma/contract.d.js';
-import contractJson from './prisma/contract.json' with { type: 'json' };
+  import postgres from '@prisma/orm-postgres/runtime';
+  import { contractFromJson } from '@prisma/orm-postgres/static';
+  import type { Contract } from './prisma/tenant/contract.d.js';
+  import contractJson from './prisma/tenant/contract.json' with { type: 'json' };
 
-import { randomBytes, randomUUID, scrypt, timingSafeEqual } from 'node:crypto';
+  import { execFile } from 'node:child_process';
+  import { promisify } from 'node:util';
+  import { randomBytes, randomUUID, scrypt, timingSafeEqual } from 'node:crypto';
 
+  import { CentralDatabaseService } from './prisma/central/central-database.service.js';
+  import { DatabaseProvisioningService } from './prisma/central/database-provisioning.service.js';
 
-const contract = contractFromJson<Contract>(contractJson);
+  const execFileAsync = promisify(execFile);
+  const contract = contractFromJson<Contract>(contractJson);
 
-if (!process.env.DATABASE_URL) {
-  throw new Error('DATABASE_URL is missing from .env');
-}
+  interface SignupBody {
+    full_name?: unknown;
+    nickname?: unknown;
+    address?: unknown;
+    birthday?: unknown;
+    contact_number?: unknown;
+    username?: unknown;
+    email?: unknown;
+    password?: unknown;
+    confirmpass?: unknown;
+  }
 
-const db = postgres({
-  contract,
-  url: process.env.DATABASE_URL,
-});
+  function hashPassword(password: string): Promise<string> {
+    const salt = randomBytes(16).toString('hex');
 
-interface SignupBody {
-  full_name?: unknown;
-  nickname?: unknown;
-  address?: unknown;
-  birthday?: unknown;
-  contact_number?: unknown;
-  username?: unknown;
-  email?: unknown;
-  password?: unknown;
-  confirmpass?: unknown;
-}
+    return new Promise((resolve, reject) => {
+      scrypt(password, salt, 64, (error, key) => {
+        if (error) return reject(error);
+        resolve(`scrypt$${salt}$${key.toString('hex')}`);
+      });
+    });
+  }
 
-function hashPassword(password: string): Promise<string> {
-  const salt = randomBytes(16).toString('hex');
+  function verifyPassword(password: string, storedHash: string): Promise<boolean> {
+    return new Promise((resolve, reject) => {
+      const parts = storedHash.split('$');
 
-  return new Promise((resolve, reject) => {
-    scrypt(password, salt, 64, (error, derivedKey) => {
-      if (error) {
-        reject(error);
-        return;
+      if (parts.length !== 3 || parts[0] !== 'scrypt') {
+        return resolve(false);
       }
 
-      resolve(`scrypt$${salt}$${derivedKey.toString('hex')}`);
-    });
-  });
-}
+      const salt = parts[1];
+      const originalHash = Buffer.from(parts[2], 'hex');
 
-function verifyPassword(
-  password: string,
-  storedHash: string,
-): Promise<boolean> {
-  return new Promise((resolve, reject) => {
-    const parts = storedHash.split('$');
-
-    if (parts.length !== 3 || parts[0] !== 'scrypt') {
-      resolve(false);
-      return;
-    }
-
-    const salt = parts[1];
-    const originalHash = Buffer.from(parts[2], 'hex');
-
-    if (!salt || originalHash.length !== 64) {
-      resolve(false);
-      return;
-    }
-
-    scrypt(password, salt, 64, (error, derivedKey) => {
-      if (error) {
-        reject(error);
-        return;
+      if (!salt || originalHash.length !== 64) {
+        return resolve(false);
       }
 
-      resolve(
-        timingSafeEqual(
-          originalHash,
-          derivedKey as Buffer,
-        ),
-      );
+      scrypt(password, salt, 64, (error, key) => {
+        if (error) return reject(error);
+
+        resolve(timingSafeEqual(originalHash, key as Buffer));
+      });
     });
-  });
-}
-
-@Injectable()
-export class AppService implements OnModuleDestroy {
-  getHello(): string {
-    return 'Hello World!';
-  }
-  
-  async findActiveUserByUid(uid: string) {
-  const user = await db.orm.public.User
-    .whereUnique({ uid })
-    .first();
-
-  if (!user || user.isActive !== 1) {
-    return null;
   }
 
-  // Return safe account information only.
-  return {
-    id: user.uid,
-    uid: user.uid,
-    full_name: user.full_name,
-    nickname: user.nickname,
-    address: user.address,
-    birthday: user.birthday,
-    contact: user.contact,
-    username: user.username,
-    email: user.email,
-    isActive: user.isActive,
-  };
-}
+  @Injectable()
+  export class AppService {
+    constructor(
+      private readonly centralDb: CentralDatabaseService,
+      private readonly provisioning: DatabaseProvisioningService,
+    ) {}
 
-  async onModuleDestroy() {
-    await db.close();
-  }
-
-  async signup(body: SignupBody) {
-    const {
-      full_name,
-      nickname,
-      address,
-      birthday,
-      contact_number,
-      username,
-      email,
-      password,
-      confirmpass,
-    } = body;
-
-    // Check required fields
-    const values = [
-      full_name,
-      nickname,
-      address,
-      birthday,
-      contact_number,
-      username,
-      email,
-      password,
-      confirmpass,
-    ];
-
-    if (values.some(value => typeof value !== 'string' || !value.trim())) {
-      throw new BadRequestException('All fields are required.');
+    getHello(): string {
+      return 'Hello World!';
     }
 
-    const fullName = (full_name as string).trim();
-    const nick = (nickname as string).trim();
-    const userAddress = (address as string).trim();
-    const birth = (birthday as string).trim();
-    const contact = (contact_number as string).trim();
-    const user = (username as string).trim().toLowerCase();
-    const mail = (email as string).trim().toLowerCase();
-    const pass = password as string;
-    const confirm = confirmpass as string;
+    private connectTenant(connectionUrl: string): any {
+      return postgres({
+        contract,
+        url: connectionUrl,
+      });
+    }
 
-    // Full name
-    if (!/^[A-Za-z\s]+$/.test(fullName)) {
-      throw new BadRequestException(
-        'Full name must contain letters and spaces only.',
+    private async createTenantSchema(directUrl: string): Promise<void> {
+      await execFileAsync(
+        'npx',
+        ['prisma', 'db', 'update'],
+        {
+          cwd: process.cwd(),
+          env: {
+            ...process.env,
+            DIRECT_URL: directUrl,
+          },
+        },
       );
+
+      console.log('Tenant Prisma contract installed.');
     }
 
-    // Nickname
-    if (!/^[A-Za-z0-9]+$/.test(nick)) {
-      throw new BadRequestException(
-        'Nickname must contain letters and numbers only.',
-      );
+    async findActiveUserByUid(uid: string) {
+      const tenant = await this.centralDb.findTenantByUid(uid);
+
+      if (!tenant) return null;
+
+      const connectionUrl =
+        await this.provisioning.getTenantConnectionUri(
+          tenant.databaseName,
+          true,
+        );
+
+      const db = this.connectTenant(connectionUrl);
+
+      try {
+        const user = await db.orm.public.User
+          .whereUnique({ uid })
+          .first();
+
+        if (!user || user.isActive !== 1) return null;
+
+        return {
+          id: user.uid,
+          uid: user.uid,
+          username: tenant.username,
+          email: tenant.email,
+          full_name: user.full_name,
+          nickname: user.nickname,
+          address: user.address,
+          birthday: user.birthday,
+          contact: user.contact,
+          isActive: user.isActive,
+        };
+      } finally {
+        await db.close();
+      }
     }
 
-    // Birthday: DD/MM/YYYY
-    const birthdayMatch = birth.match(/^(\d{2})\/(\d{2})\/(\d{4})$/);
+    async signup(body: SignupBody) {
+      const {
+        full_name,
+        nickname,
+        address,
+        birthday,
+        contact_number,
+        username,
+        email,
+        password,
+        confirmpass,
+      } = body;
 
-    if (!birthdayMatch) {
-      throw new BadRequestException(
-        'Birthday must use DD/MM/YYYY format.',
-      );
+      const values = [
+        full_name, nickname, address, birthday, contact_number,
+        username, email, password, confirmpass,
+      ];
+
+      if (values.some(v => typeof v !== 'string' || !v.trim())) {
+        throw new BadRequestException('All fields are required.');
+      }
+
+      const fullName = (full_name as string).trim();
+      const nick = (nickname as string).trim();
+      const userAddress = (address as string).trim();
+      const birth = (birthday as string).trim();
+      const contact = (contact_number as string).trim();
+      const user = (username as string).trim().toLowerCase();
+      const mail = (email as string).trim().toLowerCase();
+      const pass = password as string;
+
+      if (!/^[A-Za-z\s]+$/.test(fullName)) {
+        throw new BadRequestException('Full name must contain letters and spaces only.');
+      }
+
+      if (!/^[A-Za-z0-9]+$/.test(nick)) {
+        throw new BadRequestException('Nickname must contain letters and numbers only.');
+      }
+
+      const match = birth.match(/^(\d{2})\/(\d{2})\/(\d{4})$/);
+
+      if (!match) {
+        throw new BadRequestException('Birthday must use DD/MM/YYYY format.');
+      }
+
+      const day = Number(match[1]);
+      const month = Number(match[2]);
+      const year = Number(match[3]);
+      const birthdayDate = new Date(Date.UTC(year, month - 1, day));
+
+      if (
+        birthdayDate.getUTCFullYear() !== year ||
+        birthdayDate.getUTCMonth() !== month - 1 ||
+        birthdayDate.getUTCDate() !== day
+      ) {
+        throw new BadRequestException('Invalid birthday.');
+      }
+
+      const today = new Date();
+      const todayDate = Date.UTC(today.getFullYear(), today.getMonth(), today.getDate());
+
+      if (birthdayDate.getTime() > todayDate) {
+        throw new BadRequestException('Birthday cannot be in the future.');
+      }
+
+      let age = today.getFullYear() - year;
+
+      if (
+        today.getMonth() + 1 < month ||
+        (today.getMonth() + 1 === month && today.getDate() < day)
+      ) age--;
+
+      if (age < 1) {
+        throw new BadRequestException('User must be at least 1 year old.');
+      }
+
+      if (!/^\d{11}$/.test(contact)) {
+        throw new BadRequestException('Contact number must contain exactly 11 digits.');
+      }
+
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(mail)) {
+        throw new BadRequestException('Invalid email address.');
+      }
+
+      const passwordPattern =
+        /^(?=.*[a-z])(?=.*[A-Z])(?=.*\d)(?=.*[@$!%*?&]).{8,}$/;
+
+      if (!passwordPattern.test(pass)) {
+        throw new BadRequestException(
+          'Password must be at least 8 characters and include uppercase, lowercase, number, and special character.',
+        );
+      }
+
+      if (pass !== confirmpass) {
+        throw new BadRequestException('Passwords do not match.');
+      }
+
+      if (await this.centralDb.isUsernameOrEmailTaken(user, mail)) {
+        throw new ConflictException('Username or email is already registered.');
+      }
+
+      const uid = randomUUID();
+      const databaseName = `tenant_${uid.replace(/-/g, '')}`;
+      const birthdayForDatabase =
+        `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+
+      const passwordhash = await hashPassword(pass);
+
+      // Create the user's separate Neon database.
+      await this.provisioning.createTenantDatabase(databaseName);
+
+      // Retrieve an unpooled URL for schema creation.
+      const directUrl =
+        await this.provisioning.getTenantConnectionUri(databaseName, false);
+
+      await this.createTenantSchema(directUrl);
+
+      // Use the pooled URL for normal application queries.
+      const connectionUrl =
+        await this.provisioning.getTenantConnectionUri(databaseName, true);
+
+      const db = this.connectTenant(connectionUrl);
+
+      try {
+        const createdUser = await db.orm.public.User.create({
+          uid,
+          full_name: fullName,
+          nickname: nick,
+          address: userAddress,
+          birthday: birthdayForDatabase,
+          contact,
+          passwordhash,
+          isActive: 1,
+        });
+
+        // Register the identity after the tenant user is created.
+        await this.centralDb.registerTenant(
+          uid,
+          user,
+          mail,
+          databaseName,
+        );
+
+        return {
+          users_id: createdUser.id,
+          uid,
+          full_name: createdUser.full_name,
+          nickname: createdUser.nickname,
+          address: createdUser.address,
+          birthday: createdUser.birthday,
+          contact: createdUser.contact,
+          username: user,
+          email: mail,
+          isActive: createdUser.isActive,
+        };
+      } finally {
+        await db.close();
+      }
     }
 
-    const day = Number(birthdayMatch[1]);
-    const month = Number(birthdayMatch[2]);
-    const year = Number(birthdayMatch[3]);
+    async login(body: Record<string, unknown>) {
+      const identifier =
+        typeof body.identifier === 'string'
+          ? body.identifier.trim().toLowerCase()
+          : '';
 
-    const birthdayDate = new Date(Date.UTC(year, month - 1, day));
+      const password =
+        typeof body.password === 'string' ? body.password : '';
 
-    const birthdayForDatabase = `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+      if (!identifier || !password) {
+        throw new BadRequestException('Username/email and password are required.');
+      }
 
-    if (
-      birthdayDate.getUTCFullYear() !== year ||
-      birthdayDate.getUTCMonth() !== month - 1 ||
-      birthdayDate.getUTCDate() !== day
-    ) {
-      throw new BadRequestException('Invalid birthday.');
+      const tenant = await this.centralDb.findTenantByLogin(identifier);
+
+      if (!tenant) {
+        throw new UnauthorizedException('Invalid username/email or password.');
+      }
+
+      const connectionUrl =
+        await this.provisioning.getTenantConnectionUri(
+          tenant.databaseName,
+          true,
+        );
+
+      const db = this.connectTenant(connectionUrl);
+
+      try {
+        const user = await db.orm.public.User
+          .whereUnique({ uid: tenant.id })
+          .first();
+
+        if (!user || user.isActive !== 1) {
+          throw new UnauthorizedException('Invalid username/email or password.');
+        }
+
+        const valid = await verifyPassword(password, user.passwordhash);
+
+        if (!valid) {
+          throw new UnauthorizedException('Invalid username/email or password.');
+        }
+
+        return {
+          uid: user.uid,
+          full_name: user.full_name,
+          nickname: user.nickname,
+          address: user.address,
+          birthday: user.birthday,
+          contact: user.contact,
+          username: tenant.username,
+          email: tenant.email,
+          isActive: user.isActive,
+        };
+      } finally {
+        await db.close();
+      }
     }
 
-    const today = new Date();
-    const todayDate = Date.UTC(
-      today.getFullYear(),
-      today.getMonth(),
-      today.getDate(),
-    );
+    async update(uidValue: string, body: Record<string, unknown>) {
+      if (!uidValue?.trim()) {
+        throw new BadRequestException('User ID is required.');
+      }
 
-    if (birthdayDate.getTime() > todayDate) {
-      throw new BadRequestException('Birthday cannot be in the future.');
+      const tenant = await this.centralDb.findTenantByUid(uidValue);
+
+      if (!tenant) {
+        throw new NotFoundException('User account not found.');
+      }
+
+      const {
+        full_name, nickname, address, birthday, contact_number,
+        username, email, password, confirmpass,
+      } = body;
+
+      const required = [
+        full_name, nickname, address, birthday, contact_number, username, email,
+      ];
+
+      if (required.some(v => typeof v !== 'string' || !v.trim())) {
+        throw new BadRequestException('All account fields are required.');
+      }
+
+      const fullName = (full_name as string).trim();
+      const nick = (nickname as string).trim();
+      const userAddress = (address as string).trim();
+      const birth = (birthday as string).trim();
+      const contact = (contact_number as string).trim();
+      const usernameValue = (username as string).trim().toLowerCase();
+      const emailValue = (email as string).trim().toLowerCase();
+
+      if (!/^[A-Za-z\s]+$/.test(fullName)) {
+        throw new BadRequestException('Invalid full name.');
+      }
+
+      if (!/^[A-Za-z0-9]+$/.test(nick)) {
+        throw new BadRequestException('Invalid nickname.');
+      }
+
+      const match = birth.match(/^(\d{2})\/(\d{2})\/(\d{4})$/);
+
+      if (!match) {
+        throw new BadRequestException('Birthday must use DD/MM/YYYY format.');
+      }
+
+      const [day, month, year] = match.slice(1).map(Number);
+      const date = new Date(Date.UTC(year, month - 1, day));
+
+      if (
+        date.getUTCFullYear() !== year ||
+        date.getUTCMonth() !== month - 1 ||
+        date.getUTCDate() !== day ||
+        date.getTime() > Date.now()
+      ) {
+        throw new BadRequestException('Invalid birthday.');
+      }
+
+      if (!/^\d{11}$/.test(contact)) {
+        throw new BadRequestException('Contact number must contain exactly 11 digits.');
+      }
+
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(emailValue)) {
+        throw new BadRequestException('Invalid email address.');
+      }
+
+      const connectionUrl =
+        await this.provisioning.getTenantConnectionUri(tenant.databaseName, true);
+
+      const db = this.connectTenant(connectionUrl);
+
+      try {
+        const existing = await db.orm.public.User
+          .whereUnique({ uid: uidValue })
+          .first();
+
+        if (!existing || existing.isActive !== 1) {
+          throw new NotFoundException('Active user account not found.');
+        }
+
+        const updateData: Record<string, unknown> = {
+          full_name: fullName,
+          nickname: nick,
+          address: userAddress,
+          birthday: `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`,
+          contact,
+        };
+
+        const newPassword = typeof password === 'string' ? password : '';
+        const confirmPassword = typeof confirmpass === 'string' ? confirmpass : '';
+
+        if (newPassword || confirmPassword) {
+          const passwordPattern =
+            /^(?=.*[a-z])(?=.*[A-Z])(?=.*\d)(?=.*[@$!%*?&]).{8,}$/;
+
+          if (!newPassword || newPassword !== confirmPassword || !passwordPattern.test(newPassword)) {
+            throw new BadRequestException('Invalid password or passwords do not match.');
+          }
+
+          updateData.passwordhash = await hashPassword(newPassword);
+        }
+
+        const updated = await db.orm.public.User
+          .whereUnique({ uid: uidValue })
+          .update(updateData);
+
+        // Username and email are central-directory fields.
+        await this.centralDb.updateTenantIdentity(
+          uidValue,
+          usernameValue,
+          emailValue,
+        );
+
+        return {
+          uid: updated.uid,
+          full_name: updated.full_name,
+          nickname: updated.nickname,
+          address: updated.address,
+          birthday: updated.birthday,
+          contact: updated.contact,
+          username: usernameValue,
+          email: emailValue,
+          isActive: updated.isActive,
+        };
+      } finally {
+        await db.close();
+      }
     }
 
-    let age = today.getFullYear() - year;
+    async deleteAccount(uidValue: unknown) {
+      if (typeof uidValue !== 'string' || !uidValue.trim()) {
+        throw new BadRequestException('User ID is required.');
+      }
 
-    if (
-      today.getMonth() + 1 < month ||
-      (today.getMonth() + 1 === month && today.getDate() < day)
-    ) {
-      age--;
+      const uid = uidValue.trim();
+      const tenant = await this.centralDb.findTenantByUid(uid);
+
+      if (!tenant) {
+        throw new NotFoundException('User account not found.');
+      }
+
+      const connectionUrl =
+        await this.provisioning.getTenantConnectionUri(tenant.databaseName, true);
+
+      const db = this.connectTenant(connectionUrl);
+
+      try {
+        const existing = await db.orm.public.User
+          .whereUnique({ uid })
+          .first();
+
+        if (!existing) {
+          throw new NotFoundException('User account not found.');
+        }
+
+        if (existing.isActive !== 1) {
+          throw new ConflictException('This account has already been deactivated.');
+        }
+
+        const updated = await db.orm.public.User
+          .whereUnique({ uid })
+          .update({ isActive: 0 });
+
+        return {
+          uid: updated.uid,
+          isActive: updated.isActive,
+        };
+      } finally {
+        await db.close();
+      }
     }
-
-    if (age < 1) {
-      throw new BadRequestException('User must be at least 1 year old.');
-    }
-
-    // Contact number
-    if (!/^\d{11}$/.test(contact)) {
-      throw new BadRequestException(
-        'Contact number must contain exactly 11 digits.',
-      );
-    }
-
-    // Email
-    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(mail)) {
-      throw new BadRequestException('Invalid email address.');
-    }
-
-    // Password
-    const passwordPattern =
-      /^(?=.*[a-z])(?=.*[A-Z])(?=.*\d)(?=.*[@$!%*?&]).{8,}$/;
-
-    if (!passwordPattern.test(pass)) {
-      throw new BadRequestException(
-        'Password must be at least 8 characters and include uppercase, lowercase, number, and special character.',
-      );
-    }
-
-    if (pass !== confirm) {
-      throw new BadRequestException('Passwords do not match.');
-    }
-
-    // Check duplicate email
-    const existingEmail = await db.orm.public.User
-      .whereUnique({ email: mail })
-      .first();
-
-    if (existingEmail) {
-      throw new ConflictException('Email is already registered.');
-    }
-
-    // Check duplicate username
-    const existingUsername = await db.orm.public.User
-      .whereUnique({ username: user })
-      .first();
-
-    if (existingUsername) {
-      throw new ConflictException('Username is already taken.');
-    }
-
-    // Hash password
-    const passwordhash = await hashPassword(pass);
-
-    // Save user to NeonDB
-    const createdUser = await db.orm.public.User.create({
-      uid: randomUUID(),
-      full_name: fullName,
-      nickname: nick,
-      address: userAddress,
-      birthday: birthdayForDatabase,
-      contact,
-      username: user,
-      email: mail,
-      passwordhash,
-      isActive: 1,
-    });
-
-    // Never return the password or password hash
-    return {
-      users_id: createdUser.id,
-      uid: createdUser.uid,
-      full_name: createdUser.full_name,
-      nickname: createdUser.nickname,
-      address: createdUser.address,
-      birthday: createdUser.birthday,
-      contact: createdUser.contact,
-      username: createdUser.username,
-      email: createdUser.email,
-      isActive: createdUser.isActive,
-    };
   }
-
-  async login(body: Record<string, unknown>) {
-    const identifier =
-      typeof body.identifier === 'string'
-        ? body.identifier.trim().toLowerCase()
-        : '';
-
-    const password =
-      typeof body.password === 'string'
-        ? body.password
-        : '';
-
-    if (!identifier || !password) {
-      throw new BadRequestException(
-        'Username/email and password are required.',
-      );
-    }
-
-    // Search using email or username.
-    const user = identifier.includes('@')
-      ? await db.orm.public.User.whereUnique({
-          email: identifier.toLowerCase(),
-        }).first()
-      : await db.orm.public.User.whereUnique({
-          username: identifier,
-        }).first();
-
-    // Do not reveal whether an account exists.
-    if (!user) {
-      throw new UnauthorizedException(
-        'Invalid username/email or password.',
-      );
-    }
-
-    // Verify password against the stored scrypt hash.
-    const passwordIsValid = await verifyPassword(
-      password,
-      user.passwordhash,
-    );
-
-    if (!passwordIsValid) {
-      throw new UnauthorizedException(
-        'Invalid username/email or password.',
-      );
-    }
-
-    if (user.isActive !== 1) {
-      throw new UnauthorizedException(
-        'This account is inactive.',
-      );
-    }
-
-    // Return account information, never the password hash.
-    return {
-      uid: user.uid,
-      full_name: user.full_name,
-      nickname: user.nickname,
-      address: user.address,
-      birthday: user.birthday,
-      contact: user.contact,
-      username: user.username,
-      email: user.email,
-      isActive: user.isActive,
-    };
-  }
-
-  async update(
-  uidValue: string,
-  body: Record<string, unknown>,
-) {
-  const {
-    full_name,
-    nickname,
-    address,
-    birthday,
-    contact_number,
-    username,
-    email,
-    password,
-    confirmpass,
-  } = body;
-
-  // Check UID from authenticated user.
-  if (typeof uidValue !== 'string' || !uidValue.trim()) {
-    throw new BadRequestException('User ID is required.');
-  }
-
-  const userUid = uidValue.trim();
-
-  // Check required fields (password is optional during update).
-  const requiredValues = [
-    full_name,
-    nickname,
-    address,
-    birthday,
-    contact_number,
-    username,
-    email,
-  ];
-
-  if (
-    requiredValues.some(
-      value => typeof value !== 'string' || !value.trim(),
-    )
-  ) {
-    throw new BadRequestException('All account fields are required.');
-  }
-
-  // Find the account using its unique UID.
-  const existingUser = await db.orm.public.User
-    .whereUnique({ uid: userUid })
-    .first();
-
-  if (!existingUser) {
-    throw new BadRequestException('User account not found.');
-  }
-
-  if (existingUser.isActive !== 1) {
-    throw new ConflictException('This account is deactivated.');
-  }
-
-  const fullName = (full_name as string).trim();
-  const nick = (nickname as string).trim();
-  const userAddress = (address as string).trim();
-  const birth = (birthday as string).trim();
-  const contact = (contact_number as string).trim();
-  const user = (username as string).trim().toLowerCase();
-  const mail = (email as string).trim().toLowerCase();
-
-  // Full name
-  if (!/^[A-Za-z\s]+$/.test(fullName)) {
-    throw new BadRequestException(
-      'Full name must contain letters and spaces only.',
-    );
-  }
-
-  // Nickname
-  if (!/^[A-Za-z0-9]+$/.test(nick)) {
-    throw new BadRequestException(
-      'Nickname must contain letters and numbers only.',
-    );
-  }
-
-  // Birthday: DD/MM/YYYY
-  const birthdayMatch = birth.match(/^(\d{2})\/(\d{2})\/(\d{4})$/); 
-
-  if (!birthdayMatch) {
-    throw new BadRequestException(
-      'Birthday must use DD/MM/YYYY format.',
-    );
-  }
-
-  const day = Number(birthdayMatch[1]);
-  const month = Number(birthdayMatch[2]);
-  const year = Number(birthdayMatch[3]);
-
-  const birthdayDate = new Date(Date.UTC(year, month - 1, day));
-
-  if (
-    birthdayDate.getUTCFullYear() !== year ||
-    birthdayDate.getUTCMonth() !== month - 1 ||
-    birthdayDate.getUTCDate() !== day
-  ) {
-    throw new BadRequestException('Invalid birthday.');
-  }
-
-  const today = new Date();
-
-  const todayDate = Date.UTC(
-    today.getFullYear(),
-    today.getMonth(),
-    today.getDate(),
-  );
-
-  if (birthdayDate.getTime() > todayDate) {
-    throw new BadRequestException('Birthday cannot be in the future.');
-  }
-
-  let age = today.getFullYear() - year;
-
-  if (
-    today.getMonth() + 1 < month ||
-    (today.getMonth() + 1 === month && today.getDate() < day)
-  ) {
-    age--;
-  }
-
-  if (age < 1) {
-    throw new BadRequestException('User must be at least 1 year old.');
-  }
-
-  const birthdayForDatabase =
-    `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
-
-  // Contact number
-  if (!/^\d{11}$/.test(contact)) {
-    throw new BadRequestException(
-      'Contact number must contain exactly 11 digits.',
-    );
-  }
-
-  // Email
-  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(mail)) {
-    throw new BadRequestException('Invalid email address.');
-  }
-
-  // Check duplicate email.
-  const existingEmail = await db.orm.public.User
-    .whereUnique({ email: mail })
-    .first();
-
-  if (existingEmail && existingEmail.uid !== userUid) {
-    throw new ConflictException('Email is already registered.');
-  }
-
-  // Check duplicate username.
-  const existingUsername = await db.orm.public.User
-    .whereUnique({ username: user })
-    .first();
-
-  if (existingUsername && existingUsername.uid !== userUid) {
-    throw new ConflictException('Username is already taken.');
-  }
-
-  // Prepare the account information to update.
-  const updateData: Record<string, unknown> = {
-    full_name: fullName,
-    nickname: nick,
-    address: userAddress,
-    birthday: birthdayForDatabase,
-    contact,
-    username: user,
-    email: mail,
-  };
-
-  // Update password only when the user provides a new one.
-  const newPassword =
-    typeof password === 'string' ? password : '';
-
-  const confirmPassword =
-    typeof confirmpass === 'string' ? confirmpass : '';
-
-  if (newPassword || confirmPassword) {
-    if (!newPassword || !confirmPassword) {
-      throw new BadRequestException(
-        'Both password and confirm password are required.',
-      );
-    }
-
-    const passwordPattern =
-      /^(?=.*[a-z])(?=.*[A-Z])(?=.*\d)(?=.*[@$!%*?&]).{8,}$/;
-
-    if (!passwordPattern.test(newPassword)) {
-      throw new BadRequestException(
-        'Password must be at least 8 characters and include uppercase, lowercase, number, and special character.',
-      );
-    }
-
-    if (newPassword !== confirmPassword) {
-      throw new BadRequestException('Passwords do not match.');
-    }
-
-    updateData.passwordhash = await hashPassword(newPassword);
-  }
-
-  // Update the account in NeonDB.
-  const updatedUser = await db.orm.public.User
-    .whereUnique({ uid: userUid })
-    .update(updateData);
-
-  if (!updatedUser) {
-    throw new BadRequestException('Unable to update user account.');
-  }
-
-  // Return safe account information.
-  return {
-    uid: updatedUser.uid,
-    full_name: updatedUser.full_name,
-    nickname: updatedUser.nickname,
-    address: updatedUser.address,
-    birthday: updatedUser.birthday,
-    contact: updatedUser.contact,
-    username: updatedUser.username,
-    email: updatedUser.email,
-    isActive: updatedUser.isActive,
-  };
-}
-
-
-async deleteAccount(uidValue: unknown) {
-  // Check UID.
-  if (typeof uidValue !== 'string' || !uidValue.trim()) {
-    throw new BadRequestException('User ID is required.');
-  }
-
-  const uid = uidValue.trim();
-
-  // Find the account.
-  const existingUser = await db.orm.public.User
-    .whereUnique({ uid })
-    .first();
-
-  if (!existingUser) {
-    throw new NotFoundException('User account not found.');
-  }
-
-  // Check whether the account is already deactivated.
-  if (existingUser.isActive !== 1) {
-    throw new ConflictException(
-      'This account has already been deactivated.',
-    );
-  }
-
-  // Soft delete: change isActive from 1 to 0.
-  const updatedUser = await db.orm.public.User
-    .whereUnique({ uid })
-    .update({
-      isActive: 0,
-    });
-
-  if (!updatedUser) {
-    throw new BadRequestException(
-      'Unable to deactivate user account.',
-    );
-  }
-
-  return {
-    uid: updatedUser.uid,
-    isActive: updatedUser.isActive,
-  };
-}
-
-}

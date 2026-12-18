@@ -1,0 +1,15 @@
+// use prisma-8
+
+model User {
+    id           Int      @id @default(autoincrement())
+    uid          String   @unique
+    full_name    String
+    nickname     String
+    address      String
+    birthday     Date
+    contact      String
+    passwordhash String
+    createdAt    DateTime @default(now())
+    updatedAt    temporal.UpdatedAt
+    isActive     Int      @default(1)
+}
